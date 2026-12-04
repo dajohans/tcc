@@ -8,3 +8,4 @@ assembly_test/arithmetic.o
 assembly_test/arithmetic.out
 compile_commands.json
 .cache/
+assembly_test/large_arithmetic_expr.o

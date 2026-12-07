@@ -93,6 +93,85 @@ arithmetic_tree* ast_to_arithmetic_tree(ast* expr) {
 	return node;
 }
 
+string add_code_arithmetic_tree_helper(arithmetic_tree* expr, cpu_register reg) {
+	if(expr == NULL) {
+		return uninit_str();
+	}
+	string ret_str = make_string("");
+	string result_str = uninit_str();
+	
+	if(is_arithmetic_operator(expr->node)) {
+		log_entry(LOG_CODE_GEN, "arithmetic_tree_code: Recursing to new operator");
+		if(reg == R8) {
+			ret_str = str_append_c_str(ret_str, "push r9\n");
+			result_str = add_code_arithmetic_tree(expr);
+			ret_str = str_append_c_str(ret_str, result_str.c_str);
+			free_string(&result_str);
+			ret_str = str_append_c_str(ret_str, "pop r9\n");
+		} else {
+			result_str = add_code_arithmetic_tree(expr);
+			ret_str = str_append_c_str(ret_str, result_str.c_str);
+			free_string(&result_str);
+			ret_str = str_append_c_str(ret_str, "mov r9, r8\n");
+		}
+	} else {
+		if(reg == R8) {
+			log_entry(LOG_CODE_GEN, "arithmetic_tree_code: Adding expression data to register r8: %.*s", SV_ARG(get_child(expr->node, 0)->node.terminal.lexeme));
+			ret_str = str_append_c_str(ret_str, "mov r8, ");
+		} else {
+			log_entry(LOG_CODE_GEN, "arithmetic_tree_code: Adding expression data to register r9: %.*s", SV_ARG(get_child(expr->node, 0)->node.terminal.lexeme));
+			ret_str = str_append_c_str(ret_str, "mov r9, ");
+		}
+		ret_str = str_append_sv(ret_str, get_child(expr->node, 0)->node.terminal.lexeme);
+		ret_str = str_append_c_str(ret_str, "\n");
+	}
+	return ret_str;
+}
+
+string add_code_arithmetic_tree(arithmetic_tree* expr) {
+	if(expr == NULL) {
+		return uninit_str();
+	}
+	string ret_str = make_string("");
+	string result_str = uninit_str();
+	// tree to code:
+	// l_child -> register r8
+	// r_child -> register r9
+	// store operation result in r8
+
+	
+	// Here expr.node is an operator
+	// if(r_child.node is operator) -> recurse & mov result from r8 to r9; else add r_child to register r9
+	// if(l_child.node is operator) -> push r9 & recurse & pop r9; else add l_child to register r8
+	// perform operation: imul r8, r9 or add r8, r9
+	
+	if(is_arithmetic_operator(expr->node)) {
+		log_entry(LOG_CODE_GEN, "arithmetic_tree_code: Adding code for right operand for %s", ast_node_kind_to_c_str(expr->node));
+		result_str = add_code_arithmetic_tree_helper(expr->r_child, R9);
+		ret_str = str_append_c_str(ret_str, result_str.c_str);
+		free_string(&result_str);
+		log_entry(LOG_CODE_GEN, "arithmetic_tree_code: Adding code for left operand for %s", ast_node_kind_to_c_str(expr->node));
+		result_str = add_code_arithmetic_tree_helper(expr->l_child, R8);
+		ret_str = str_append_c_str(ret_str, result_str.c_str);
+		free_string(&result_str);
+		log_entry(LOG_CODE_GEN, "arithmetic_tree_code: Adding code for %s", ast_node_kind_to_c_str(expr->node));
+		if(is_operator_plus(expr->node)) {
+			ret_str = str_append_c_str(ret_str, "add r8, r9\n");
+		} else if(is_operator_mult(expr->node)) {
+			ret_str = str_append_c_str(ret_str, "imul r8, r9\n");
+		}
+	} else {
+		// This should probably only happen if there are no operations
+		// in the original expression, otherwise non-operation case is
+		// passed into add_code_arithmetic_tree_helper() and is never
+		// treated in this function.
+		ret_str = str_append_c_str(ret_str, "mov r8, ");
+		ret_str = str_append_sv(ret_str, expr->node->node.terminal.lexeme);
+		ret_str = str_append_c_str(ret_str, "\n");
+	}
+	return ret_str;
+}
+
 bool free_arithmetic_tree(arithmetic_tree* at) {
 	if(at == NULL) {
 		return false;
@@ -145,83 +224,14 @@ string add_code_function_label(ast* identifier) {
 	);
 }
 
-string add_code_expression_helper(ast* expr) {
-	if(!is_expression(expr)) {
-		return uninit_str();
-	}
-	string ret_str = uninit_str();
-	if(!is_nested_expression(expr)) {
-		ast* child = get_child(expr, 0);
-		if(child == NULL) {
-			return uninit_str();
-		}
-		ret_str = make_string("mov r9, ");
-		ret_str = str_append_sv(ret_str, child->node.terminal.lexeme);
-		ret_str = str_append_c_str(ret_str, "\n");
-	} else {
-		ret_str = add_code_expression_helper(get_child(expr, 2));
-		if(invalid_str(ret_str)) {
-			return uninit_str();
-		}
-		ast* child = get_child(expr, 0);
-		// child is an expression. Need to get the underlying terminal
-		// node, which we denote grandchild.
-		ast* grandchild = get_child(child, 0);
-		ret_str = str_append_c_str(ret_str, "mov r8, ");
-		ret_str = str_append_sv(ret_str, grandchild->node.terminal.lexeme);
-		ret_str = str_append_c_str(ret_str, "\n");
-		
-		child = get_child(expr, 1);
-		if(is_operator_plus(child)) {
-			ret_str = str_append_c_str(ret_str, "add r9, r8\n");
-		} else if(is_operator_mult(child)) {
-			ret_str = str_append_c_str(ret_str, "imul r9, r8\n");
-		}
-	// As long as there are no parenthesis in the arithmetic
-	// expression, it should be enough to use 3 registers to compute
-	// the expression, perhaps only 2 registers. Suppose these are
-	// registers r8, r9, r10. Whenever a parenthesis is encountered,
-	// put the the currently used registers on the stack. If only r8
-	// is used, put it on the stack; if all are used put all three on
-	// the stack. Then proceed to the sub-expression inside the
-	// parenthesis. If that sub-expression does not itself contain
-	// parentheses, then it can be computed using only r8, r9, r10.
-	// When restoring the rergister values from the stack, put the
-	// newly computed value from the parenthesis sub-expression in the
-	// register of lowest number. For example, if r8 is used, put the
-	// computer sub-expression value in r9. If r8 is not used (which
-	// could perhaps happen if the first symbol in an expression is a
-	// parenthesis), then put the computed sub-expression value in r8.
-	// Then proceed.
-	// This seems to require a new data structure: stack.
-	// With this new stack data structure, we keep track of what has
-	// been placed on the memory stack. Since the memory stack is not
-	// annotated, we need to keep track of what has been placed there.
-	}
-	return ret_str;
-}
-
 string add_code_expression(ast* expr) {
 	if(!is_expression(expr)) {
 		return uninit_str();
 	}
 	arithmetic_tree* at = ast_to_arithmetic_tree(expr);
 	print_arithmetic_tree(at);
+	string ret_str = add_code_arithmetic_tree(at);
 	free_arithmetic_tree(at);
-	
-	string ret_str = uninit_str();
-	if(!is_nested_expression(expr)) {
-		ast* child = get_child(expr, 0);
-		if(child == NULL) {
-			return uninit_str();
-		}
-		ret_str = make_string("mov r8, ");
-		ret_str = str_append_sv(ret_str, child->node.terminal.lexeme);
-		ret_str = str_append_c_str(ret_str, "\n");
-	} else {
-		ret_str = add_code_expression_helper(expr);
-		ret_str = str_append_c_str(ret_str, "mov r8, r9\n");
-	}
 	return ret_str;
 }
 
